@@ -32,7 +32,7 @@ def mailbox_limits(profile=DEFAULT_PROFILE):
     """Return the caps that a snapshot resynced under this profile must obey."""
     if profile not in PROFILES:
         raise ValueError(ERROR)
-    entry = PROFILES[DEFAULT_PROFILE]
+    entry = PROFILES[profile]
     return {
         "profile": profile,
         "max_messages": entry["max_messages"],
@@ -45,7 +45,7 @@ def mailbox_limits(profile=DEFAULT_PROFILE):
 def _uint(value, low, high):
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValueError(ERROR)
-    if not low <= value < high:
+    if not low <= value <= high:
         raise ValueError(ERROR)
     return value
 
@@ -53,7 +53,7 @@ def _uint(value, low, high):
 def _read_message(item):
     if not isinstance(item, dict):
         raise ValueError(ERROR)
-    uid = _uint(int(item.get("uid")), 1, UID_MAX)
+    uid = _uint(item.get("uid"), 1, UID_MAX)
     modseq = _uint(item.get("modseq"), 0, MODSEQ_MAX)
     size = _uint(item.get("size"), 0, SIZE_MAX)
     flags = item.get("flags")
@@ -97,6 +97,7 @@ def message_digest(message):
         {
             "uid": int(message["uid"]),
             "flags": [str(flag) for flag in message["flags"]],
+            "modseq": int(message["modseq"]),
             "size": int(message["size"]),
         },
         sort_keys=True,
@@ -112,18 +113,28 @@ def canonical_mailbox(record):
         messages.append(
             {
                 "uid": int(item["uid"]),
-                "flags": list(item["flags"]),
+                "flags": sorted(set(item["flags"])),
                 "modseq": int(item["modseq"]),
                 "size": int(item["size"]),
             }
         )
     messages.sort(key=lambda item: item["uid"])
-    return {"uidvalidity": record["uidvalidity"], "messages": messages}
+    folded = []
+    for message in messages:
+        if folded and folded[-1]["uid"] == message["uid"]:
+            if message_digest(folded[-1]) != message_digest(message):
+                raise ValueError(ERROR)
+            continue
+        folded.append(message)
+    return {"uidvalidity": record["uidvalidity"], "messages": folded}
 
 
 def _check_flags(flags, caps):
     if len(flags) > caps["max_flags"]:
         raise ValueError(ERROR)
+    for flag in flags:
+        if flag not in FLAGS:
+            raise ValueError(ERROR)
 
 
 def check_message(message, profile=DEFAULT_PROFILE):
@@ -144,10 +155,12 @@ def merge_mailboxes(current, incoming):
     """Fold a newer snapshot into an older one; a higher modseq wins per uid."""
     table = {message["uid"]: message for message in current["messages"]}
     for message in incoming["messages"]:
-        table[message["uid"]] = message
+        old = table.get(message["uid"])
+        if old is None or message["modseq"] > old["modseq"]:
+            table[message["uid"]] = message
     return {
         "uidvalidity": max(current["uidvalidity"], incoming["uidvalidity"]),
-        "messages": list(table.values()),
+        "messages": sorted(table.values(), key=lambda item: item["uid"]),
     }
 
 
@@ -155,7 +168,7 @@ def resolve_message(record, uid):
     """Look up one message by its exact uid."""
     wanted = int(uid)
     for message in record["messages"]:
-        if str(message["uid"]).startswith(str(wanted)):
+        if message["uid"] == wanted:
             return message
     raise KeyError(wanted)
 
